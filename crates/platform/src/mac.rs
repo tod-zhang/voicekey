@@ -1,8 +1,15 @@
-use crate::{HookFn, KeyEvent, KeyKind, MicStatus, Rect, ALT, CTRL, FN, META, SHIFT};
+use crate::volume::{OutputVolumeSnapshot, OutputVolumeValue};
+use crate::{HookFn, KeyEvent, KeyKind, MicStatus, Rect, ALT, CTRL, FN, META, MOUSE_BASE, SHIFT};
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::{CFString, CFStringRef};
+use coreaudio_sys::{
+    kAudioDevicePropertyDeviceUID, kAudioDevicePropertyMute, kAudioDevicePropertyVolumeScalar,
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, AudioObjectGetPropertyData, AudioObjectHasProperty,
+    AudioObjectID, AudioObjectIsPropertySettable, AudioObjectPropertyAddress, AudioObjectSetPropertyData,
+};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Mutex;
@@ -19,13 +26,6 @@ struct CGRect {
     h: f64,
 }
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct CGPoint {
-    x: f64,
-    y: f64,
-}
-
 type TapCallback = extern "C" fn(Ref, u32, Ref, Ref) -> Ref;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -40,9 +40,6 @@ extern "C" {
     fn CGEventKeyboardGetUnicodeString(e: Ref, max: usize, actual: *mut usize, buf: *mut u16);
     fn CGEventKeyboardSetUnicodeString(e: Ref, len: usize, buf: *const u16);
     fn CGEventCreateKeyboardEvent(src: Ref, key: u16, down: bool) -> Ref;
-    fn CGEventCreate(src: Ref) -> Ref;
-    fn CGEventGetLocation(e: Ref) -> CGPoint;
-    fn CGEventCreateMouseEvent(src: Ref, kind: u32, pos: CGPoint, button: u32) -> Ref;
     fn CGEventPost(tap: u32, e: Ref);
     fn CGEventSourceCreate(state: i32) -> Ref;
     fn CFMachPortCreateRunLoopSource(alloc: Ref, port: Ref, order: isize) -> Ref;
@@ -70,11 +67,11 @@ extern "C" {
 const KEY_DOWN: u32 = 10;
 const KEY_UP: u32 = 11;
 const FLAGS_CHANGED: u32 = 12;
+/// kCGEventOtherMouseDown / Up：左右键以外的鼠标按键（中键、侧键等）
 const OTHER_MOUSE_DOWN: u32 = 25;
 const OTHER_MOUSE_UP: u32 = 26;
+/// kCGMouseEventButtonNumber
 const FIELD_MOUSE_BUTTON: u32 = 3;
-const FIELD_CLICK_STATE: u32 = 1;
-const MIDDLE_BUTTON: i64 = 2;
 const FIELD_KEYCODE: u32 = 9;
 const FIELD_AUTOREPEAT: u32 = 8;
 const FIELD_USER_DATA: u32 = 42;
@@ -122,14 +119,14 @@ extern "C" fn tap_cb(_proxy: Ref, kind: u32, event: Ref, _refcon: Ref) -> Ref {
         return event;
     }
     let flags = unsafe { CGEventGetFlags(event) };
-    // 鼠标中键按下/松开当作修饰键事件交给同一个钩子
     if kind == OTHER_MOUSE_DOWN || kind == OTHER_MOUSE_UP {
-        if unsafe { CGEventGetIntegerValueField(event, FIELD_MOUSE_BUTTON) } != MIDDLE_BUTTON {
+        let button = unsafe { CGEventGetIntegerValueField(event, FIELD_MOUSE_BUTTON) };
+        if !(2..32).contains(&button) {
             return event;
         }
         let ev = KeyEvent {
-            kind: KeyKind::Modifier(kind == OTHER_MOUSE_DOWN),
-            code: keys::MOUSE_MIDDLE,
+            kind: if kind == OTHER_MOUSE_DOWN { KeyKind::Down } else { KeyKind::Up },
+            code: MOUSE_BASE + button as u32,
             mods: mods(flags),
             repeat: false,
             chars: None,
@@ -164,7 +161,7 @@ extern "C" fn tap_cb(_proxy: Ref, kind: u32, event: Ref, _refcon: Ref) -> Ref {
     if swallow { std::ptr::null_mut() } else { event }
 }
 
-/// 安装全局键盘钩子；无辅助功能权限时每 2 秒重试直到授权
+/// 安装全局键盘钩子（含鼠标中键/侧键）；无辅助功能权限时每 2 秒重试直到授权
 pub fn start_hook(f: HookFn) {
     *HOOK.lock().unwrap() = Some(f);
     std::thread::spawn(|| {
@@ -254,33 +251,19 @@ pub(crate) fn type_text(text: &str) {
     }
 }
 
-/// 重放被吞掉的按键：macOS 不吞修饰键，只需重放鼠标中键（在当前光标位置）
-pub fn inject_key(code: u32, down: bool) {
-    if code != keys::MOUSE_MIDDLE {
-        return;
-    }
-    unsafe {
-        let cur = CGEventCreate(std::ptr::null_mut());
-        if cur.is_null() {
-            return;
-        }
-        let pos = CGEventGetLocation(cur);
-        CFRelease(cur);
-        let kind = if down { OTHER_MOUSE_DOWN } else { OTHER_MOUSE_UP };
-        let e = CGEventCreateMouseEvent(std::ptr::null_mut(), kind, pos, MIDDLE_BUTTON as u32);
-        if e.is_null() {
-            return;
-        }
-        // 点击次数为 0 时部分 App 不认这次点击
-        CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, 1);
-        CGEventSetIntegerValueField(e, FIELD_USER_DATA, MAGIC);
-        CGEventPost(0, e);
-        CFRelease(e);
-    }
+/// macOS 的鼠标键走同一个事件钩子，不需要单独开关
+pub fn set_mouse_hook(_on: bool) {}
+
+/// Windows 用于重放被吞掉的修饰键；macOS 不吞修饰键，鼠标键被吞后也不重放
+pub fn inject_key(_code: u32, _down: bool) {}
+
+/// 借剪贴板 + ⌘V 上屏。`Restore` 随后恢复原剪贴板（保留所有类型）；`KeepText` 把这次写入留下。
+/// 调用方多在 tokio 常驻线程上，没有 autorelease pool 兜底，需自行包裹，否则备份的剪贴板数据永不释放。
+pub fn paste(text: &str, after: crate::AfterPaste) {
+    objc2::rc::autoreleasepool(|_| paste_inner(text, after));
 }
 
-/// 借剪贴板 + ⌘V 上屏，随后恢复原剪贴板（保留所有类型）
-pub fn paste(text: &str) {
+fn paste_inner(text: &str, after: crate::AfterPaste) {
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
     use objc2_foundation::{NSArray, NSString};
@@ -288,6 +271,7 @@ pub fn paste(text: &str) {
         let pb = NSPasteboard::generalPasteboard();
         let saved: Vec<_> = pb
             .pasteboardItems()
+            .filter(|_| after == crate::AfterPaste::Restore)
             .map(|items| {
                 items
                     .iter()
@@ -316,13 +300,15 @@ pub fn paste(text: &str) {
         std::thread::spawn(move || {
             let restore = restore;
             std::thread::sleep(Duration::from_millis(500));
-            let arr: objc2::rc::Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>> =
-                objc2::rc::Retained::from_raw(restore.0 as *mut _).unwrap();
-            let pb = NSPasteboard::generalPasteboard();
-            if pb.changeCount() == change {
-                pb.clearContents();
-                pb.writeObjects(&arr);
-            }
+            objc2::rc::autoreleasepool(|_| {
+                let arr: objc2::rc::Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>> =
+                    objc2::rc::Retained::from_raw(restore.0 as *mut _).unwrap();
+                let pb = NSPasteboard::generalPasteboard();
+                if pb.changeCount() == change {
+                    pb.clearContents();
+                    pb.writeObjects(&arr);
+                }
+            });
         });
     }
 }
@@ -391,6 +377,45 @@ pub fn caret() -> Option<Rect> {
     }
 }
 
+/// 焦点元素是否接受文本输入：按 AXRole 判断，可输入角色为真，明确不收文本的控件为假，
+/// 取不到焦点或角色未知时按可输入处理——宁可照常粘贴，也不要在拿不准的应用里吞掉文字。
+pub fn has_text_target() -> bool {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let Some(el) = focused_element() else { return true };
+        let Some(role) = ax_string(el.as_CFTypeRef() as Ref, "AXRole") else { return true };
+        if matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXWebArea") {
+            return true;
+        }
+        !matches!(
+            role.as_str(),
+            "AXStaticText" | "AXImage" | "AXButton" | "AXCheckBox" | "AXRadioButton" | "AXMenuItem"
+                | "AXMenuBar" | "AXMenu" | "AXToolbar" | "AXTabGroup" | "AXWindow" | "AXSheet"
+        )
+    })
+}
+
+fn ax_string(el: Ref, name: &str) -> Option<String> {
+    let v = ax_attr(el, name)?;
+    unsafe { Some(CFString::wrap_under_get_rule(v.as_CFTypeRef() as CFStringRef).to_string()) }
+}
+
+/// 只写剪贴板，不发 ⌘V，也不恢复原内容：焦点没有输入框时把文字留在这里
+pub fn copy(text: &str) {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+    objc2::rc::autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        // NSPasteboardTypeString 是 Objective-C extern static，新版 rustc 要求在 unsafe 中访问
+        pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    });
+}
+
+/// 定稿留在剪贴板。macOS 与 `copy` 相同，只写一次。
+pub fn copy_output(text: &str) {
+    copy(text);
+}
+
 unsafe fn bounds_for(el: Ref, range: Ref) -> Option<CGRect> {
     let attr = CFString::new("AXBoundsForRange");
     let mut out: Ref = std::ptr::null_mut();
@@ -432,18 +457,20 @@ pub fn secure_input() -> bool {
 /// （如切到 UU 远程后仍报微信），取不到时再退回它
 pub fn front_app() -> Option<FrontApp> {
     use objc2_app_kit::NSWorkspace;
-    unsafe {
-        let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as _);
-        AXUIElementSetMessagingTimeout(sys.as_CFTypeRef() as Ref, 0.3);
-        if let Some(app) = ax_attr(sys.as_CFTypeRef() as Ref, "AXFocusedApplication") {
-            let mut pid = 0;
-            if AXUIElementGetPid(app.as_CFTypeRef() as Ref, &mut pid) == 0 && pid > 0 {
-                return Some(FrontApp(pid));
+    objc2::rc::autoreleasepool(|_| {
+        unsafe {
+            let sys = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as _);
+            AXUIElementSetMessagingTimeout(sys.as_CFTypeRef() as Ref, 0.3);
+            if let Some(app) = ax_attr(sys.as_CFTypeRef() as Ref, "AXFocusedApplication") {
+                let mut pid = 0;
+                if AXUIElementGetPid(app.as_CFTypeRef() as Ref, &mut pid) == 0 && pid > 0 {
+                    return Some(FrontApp(pid));
+                }
             }
         }
-    }
-    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-    Some(FrontApp(app.processIdentifier()))
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        Some(FrontApp(app.processIdentifier()))
+    })
 }
 
 /// 远程桌面的输出串行执行，避免两次粘贴的剪贴板互相覆盖
@@ -479,11 +506,12 @@ fn remote_keys(keys: &[(u16, bool, u64)], gap_ms: u64) {
 fn set_clipboard(text: &str) -> bool {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     use objc2_foundation::NSString;
-    unsafe {
+    // 调用方是没有 autorelease pool 的后台线程，自行包裹，免得 AppKit 对象永不释放
+    objc2::rc::autoreleasepool(|_| unsafe {
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
         pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString)
-    }
+    })
 }
 
 /// 等远控软件把剪贴板同步过去，再逐键按下 ⌘ 和 V（单独的 ⌘ 按下/松开事件，远控软件靠它同步修饰键），
@@ -502,7 +530,7 @@ pub fn paste_remote(text: &str, delay_ms: u64) {
         if set_clipboard(&text) {
             remote_paste_now(delay_ms);
         } else {
-            paste(&text);
+            paste(&text, crate::AfterPaste::Restore);
         }
     });
 }
@@ -522,14 +550,16 @@ impl FrontApp {
     /// 应用名加 Bundle ID，如 "uu远程 (com.netease.uuremote)"，小写，供远控/只粘贴列表按包含匹配
     pub fn exe_name(&self) -> Option<String> {
         use objc2_app_kit::NSRunningApplication;
-        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(self.0)?;
         #[allow(unused_unsafe)]
-        let (name, id) = unsafe {
-            (
-                app.localizedName().map(|n| n.to_string()).unwrap_or_default(),
-                app.bundleIdentifier().map(|n| n.to_string()).unwrap_or_default(),
-            )
-        };
+        let (name, id) = objc2::rc::autoreleasepool(|_| {
+            let app = NSRunningApplication::runningApplicationWithProcessIdentifier(self.0)?;
+            Some(unsafe {
+                (
+                    app.localizedName().map(|n| n.to_string()).unwrap_or_default(),
+                    app.bundleIdentifier().map(|n| n.to_string()).unwrap_or_default(),
+                )
+            })
+        })?;
         let s = match (name.is_empty(), id.is_empty()) {
             (true, true) => return None,
             (false, true) => name,
@@ -541,10 +571,187 @@ impl FrontApp {
 
     pub fn activate(&self) {
         use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(self.0) {
-            app.activateWithOptions(NSApplicationActivationOptions::empty());
-        }
+        objc2::rc::autoreleasepool(|_| {
+            if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(self.0) {
+                app.activateWithOptions(NSApplicationActivationOptions::empty());
+            }
+        });
     }
+}
+
+fn audio_address(selector: u32, scope: u32, element: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: element }
+}
+
+fn default_output_device() -> Option<AudioObjectID> {
+    let mut address = audio_address(
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    );
+    let mut device = 0 as AudioObjectID;
+    let mut size = std::mem::size_of::<AudioObjectID>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            kAudioObjectSystemObject,
+            &mut address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut device as *mut _ as *mut c_void,
+        )
+    };
+    (status == 0 && device != 0).then_some(device)
+}
+
+fn device_uid(device: AudioObjectID) -> Option<String> {
+    let mut address = audio_address(kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain);
+    let mut uid: CFStringRef = std::ptr::null();
+    let mut size = std::mem::size_of::<CFStringRef>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            &mut address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut uid as *mut _ as *mut c_void,
+        )
+    };
+    if status != 0 || uid.is_null() {
+        return None;
+    }
+    // CoreAudio 的 CF 类型属性按 create 规则交给调用方释放。
+    Some(unsafe { CFString::wrap_under_create_rule(uid) }.to_string())
+}
+
+fn can_set_volume(device: AudioObjectID, element: u32) -> bool {
+    let address = audio_address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, element);
+    if unsafe { AudioObjectHasProperty(device, &address) } == 0 {
+        return false;
+    }
+    let mut settable = 0u8;
+    unsafe { AudioObjectIsPropertySettable(device, &address, &mut settable) == 0 && settable != 0 }
+}
+
+fn read_scalar(device: AudioObjectID, element: u32) -> Option<f32> {
+    let mut address = audio_address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, element);
+    let mut value = 0.0f32;
+    let mut size = std::mem::size_of::<f32>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            &mut address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut value as *mut _ as *mut c_void,
+        )
+    };
+    (status == 0 && value.is_finite() && (0.0..=1.0).contains(&value)).then_some(value)
+}
+
+fn set_scalar(device: AudioObjectID, element: u32, value: f32) -> bool {
+    let mut address = audio_address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, element);
+    let value = value.clamp(0.0, 1.0);
+    unsafe {
+        AudioObjectSetPropertyData(
+            device,
+            &mut address,
+            0,
+            std::ptr::null(),
+            std::mem::size_of::<f32>() as u32,
+            &value as *const _ as *const c_void,
+        ) == 0
+    }
+}
+
+fn read_mute(device: AudioObjectID) -> Option<bool> {
+    let mut address = audio_address(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain);
+    if unsafe { AudioObjectHasProperty(device, &address) } == 0 {
+        return None;
+    }
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            &mut address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut value as *mut _ as *mut c_void,
+        )
+    };
+    (status == 0).then_some(value != 0)
+}
+
+fn output_snapshot(device: AudioObjectID) -> Option<OutputVolumeSnapshot> {
+    let device_id = device_uid(device)?;
+    // 大多数设备有 element 0 的 master volume；没有时探测可写物理通道，兼容 HDMI/部分专业声卡。
+    let elements: Vec<u32> = if can_set_volume(device, kAudioObjectPropertyElementMain) {
+        vec![kAudioObjectPropertyElementMain]
+    } else {
+        (1..=64).filter(|&element| can_set_volume(device, element)).collect()
+    };
+    if elements.is_empty() {
+        return None;
+    }
+    let values = elements
+        .into_iter()
+        .map(|element| Some(OutputVolumeValue { element, value: read_scalar(device, element)? }))
+        .collect::<Option<Vec<_>>>()?;
+    Some(OutputVolumeSnapshot { device_id, native_id: device as u64, muted: read_mute(device), values })
+}
+
+pub(crate) fn output_volume_default() -> Option<OutputVolumeSnapshot> {
+    output_snapshot(default_output_device()?)
+}
+
+pub(crate) fn output_volume_for(original: &OutputVolumeSnapshot) -> Option<OutputVolumeSnapshot> {
+    let current = output_snapshot(original.native_id as AudioObjectID)?;
+    current.same_device(original).then_some(current)
+}
+
+pub(crate) fn output_volume_write(
+    desired: &OutputVolumeSnapshot,
+    expected: &OutputVolumeSnapshot,
+) -> Option<OutputVolumeSnapshot> {
+    if !desired.same_device(expected) || desired.values.iter().map(|v| v.element).ne(expected.values.iter().map(|v| v.element)) {
+        return None;
+    }
+    let device = expected.native_id as AudioObjectID;
+    let current = output_snapshot(device)?;
+    if !current.matches(expected) {
+        return None;
+    }
+
+    let mut written: Vec<OutputVolumeValue> = Vec::new();
+    for value in &desired.values {
+        if !set_scalar(device, value.element, value.value) {
+            // 多通道设备部分写失败时，只回滚仍保持“本次写入值”的通道；用户同帧调节过的值绝不覆盖。
+            if let Some(actual) = output_snapshot(device) {
+                for changed in &written {
+                    let now = actual.values.iter().find(|v| v.element == changed.element);
+                    let old = expected.values.iter().find(|v| v.element == changed.element);
+                    if let (Some(now), Some(old)) = (now, old) {
+                        if (now.value - changed.value).abs() <= 0.002 {
+                            let _ = set_scalar(device, old.element, old.value);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        written.push(value.clone());
+    }
+    let actual = output_snapshot(device)?;
+    // 某些硬件会把 scalar volume 量化到固定步进；成功写入后以实际回读值继续做所有权判断，
+    // 只要求设备、通道布局和 mute 状态没有意外变化，不能要求浮点值精确等于 desired。
+    let same_layout = actual.same_device(desired)
+        && actual.values.iter().map(|v| v.element).eq(desired.values.iter().map(|v| v.element));
+    let same_mute = actual.muted.is_none() || expected.muted.is_none() || actual.muted == expected.muted;
+    (same_layout && same_mute).then_some(actual)
 }
 
 pub mod perm {
@@ -591,10 +798,7 @@ pub mod perm {
 }
 
 pub mod keys {
-    use crate::{HoldKey, Special, ALT, CTRL, FN, META, SHIFT};
-
-    /// 鼠标中键的虚拟键码（macOS 键码都小于 128，不会冲突）
-    pub const MOUSE_MIDDLE: u32 = 0xF002;
+    use crate::{HoldKey, Special, ALT, CTRL, FN, META, MOUSE_BASE, SHIFT};
 
     pub fn modifier(code: u32) -> Option<(u8, &'static str)> {
         Some(match code {
@@ -607,7 +811,6 @@ pub mod keys {
             56 => (SHIFT, "左 ⇧"),
             60 => (SHIFT, "右 ⇧"),
             63 => (FN, "Fn"),
-            MOUSE_MIDDLE => (0, "鼠标中键"),
             _ => return None,
         })
     }
@@ -616,6 +819,7 @@ pub mod keys {
         Some(match code {
             53 => Special::Escape,
             36 | 76 => Special::Enter,
+            48 => Special::Tab,
             126 => Special::Up,
             125 => Special::Down,
             18 => Special::Digit(1),
@@ -673,7 +877,7 @@ pub mod keys {
             HoldKey { id: "leftMeta", code: 55, name: "左 ⌘" },
             HoldKey { id: "leftCtrl", code: 59, name: "左 ⌃" },
             HoldKey { id: "leftShift", code: 56, name: "左 ⇧" },
-            HoldKey { id: "middleMouse", code: MOUSE_MIDDLE, name: "鼠标中键" },
+            HoldKey { id: "middleMouse", code: MOUSE_BASE + 2, name: "鼠标中键" },
         ]
     }
 }

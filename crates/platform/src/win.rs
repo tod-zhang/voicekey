@@ -1,26 +1,35 @@
-use crate::{HookFn, KeyEvent, KeyKind, MicStatus, Rect, ALT, CTRL, META, SHIFT};
-use std::sync::Mutex;
+use crate::volume::{OutputVolumeSnapshot, OutputVolumeValue};
+use crate::{HookFn, KeyEvent, KeyKind, MicStatus, Rect, ALT, CTRL, META, MOUSE_BASE, SHIFT};
+use arboard::SetExtWindows;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use windows::core::{Interface, PWSTR};
+use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED,
+};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEINPUT,
-    VIRTUAL_KEY,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId,
-    SetForegroundWindow, SetWindowsHookExW, TranslateMessage, GUITHREADINFO, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
-    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetParent,
+    GetWindowThreadProcessId, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, GUITHREADINFO, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 /// 自己注入的事件打标记（dwExtraInfo），钩子里跳过
@@ -70,21 +79,25 @@ unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-/// 鼠标中键按下/松开当作修饰键事件交给同一个钩子（键码 VK_MBUTTON）
+/// 鼠标中键与侧键（XBUTTON1/2）按下、松开，按键盘事件的形式交给同一个回调；左右键与移动直接放行
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let msg = wparam.0 as u32;
-    if code == HC_ACTION as i32 && (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) {
+    if code == HC_ACTION as i32 {
         let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        if m.dwExtraInfo != MAGIC {
+        let msg = wparam.0 as u32;
+        let button = match msg {
+            WM_MBUTTONDOWN | WM_MBUTTONUP => Some(2),
+            WM_XBUTTONDOWN | WM_XBUTTONUP => match (m.mouseData >> 16) & 0xFFFF {
+                1 => Some(3),
+                2 => Some(4),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(b) = button.filter(|_| m.dwExtraInfo != MAGIC) {
+            let pressed = msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
             let mut st = STATE.lock().unwrap();
-            let pressed = msg == WM_MBUTTONDOWN;
-            let ev = KeyEvent {
-                kind: KeyKind::Modifier(pressed),
-                code: keys::MOUSE_MIDDLE,
-                mods: mods(&st.down),
-                repeat: false,
-                chars: None,
-            };
+            let kind = if pressed { KeyKind::Down } else { KeyKind::Up };
+            let ev = KeyEvent { kind, code: MOUSE_BASE + b, mods: mods(&st.down), repeat: false, chars: None };
             if let Some(f) = st.hook.as_mut() {
                 if f(&ev) {
                     return LRESULT(1);
@@ -95,6 +108,38 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+/// 只有快捷键用到鼠标键（或正在录制快捷键）时才装鼠标钩子。鼠标钩子会让全系统每一次鼠标移动/点击
+/// 都先经过本进程：一旦本进程卡住，桌面上的点击就会全部卡住，而用 Raw Input 的游戏（如 Dota 2）不受影响，
+/// 看起来像「鼠标还被游戏占着」。
+static MOUSE_WANTED: AtomicBool = AtomicBool::new(false);
+static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+const WM_SYNC_MOUSE: u32 = WM_APP + 1;
+
+pub fn set_mouse_hook(on: bool) {
+    if MOUSE_WANTED.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    let tid = HOOK_TID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_SYNC_MOUSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 在钩子线程上按 MOUSE_WANTED 装上或卸下鼠标钩子；失败不影响键盘快捷键
+unsafe fn sync_mouse_hook(cur: &mut Option<HHOOK>) {
+    let want = MOUSE_WANTED.load(Ordering::SeqCst);
+    if want && cur.is_none() {
+        let module = GetModuleHandleW(None).ok();
+        *cur = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module.map(Into::into), 0).ok();
+    } else if !want {
+        if let Some(h) = cur.take() {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    }
+}
+
 pub fn start_hook(f: HookFn) {
     STATE.lock().unwrap().hook = Some(f);
     std::thread::spawn(|| unsafe {
@@ -102,9 +147,17 @@ pub fn start_hook(f: HookFn) {
         if SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), module.map(Into::into), 0).is_err() {
             return;
         }
-        let _ = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module.map(Into::into), 0);
+        let mut mouse = None;
+        sync_mouse_hook(&mut mouse);
+        HOOK_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        // 发布线程 ID 之前 MOUSE_WANTED 可能刚变过，再对齐一次
+        sync_mouse_hook(&mut mouse);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.is_invalid() && msg.message == WM_SYNC_MOUSE {
+                sync_mouse_hook(&mut mouse);
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -126,13 +179,25 @@ fn send(inputs: &[INPUT]) {
     }
 }
 
+/// 重放被吞掉的修饰键。会在钩子回调里被调用：回调里直接 SendInput 的话，注入的事件要再经过这个正在忙的
+/// 钩子线程，会拖到 LowLevelHooksTimeout，所以交给专门线程按顺序发送
 pub fn inject_key(code: u32, down: bool) {
-    if code == keys::MOUSE_MIDDLE {
-        let flags = if down { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP };
-        let mi = MOUSEINPUT { dwFlags: flags, dwExtraInfo: MAGIC, ..Default::default() };
-        send(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }]);
-        return;
+    static TX: OnceLock<Mutex<Sender<(u32, bool)>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = channel::<(u32, bool)>();
+        std::thread::spawn(move || {
+            for (code, down) in rx {
+                inject_key_now(code, down);
+            }
+        });
+        Mutex::new(tx)
+    });
+    if let Ok(tx) = tx.lock() {
+        let _ = tx.send((code, down));
     }
+}
+
+fn inject_key_now(code: u32, down: bool) {
     let flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
     send(&[key_input(code as u16, 0, flags)]);
 }
@@ -152,15 +217,16 @@ pub(crate) fn type_text(text: &str) {
     send(&inputs);
 }
 
-/// 借剪贴板 + Ctrl+V 上屏，随后恢复原剪贴板（文本/图片）
-pub fn paste(text: &str) {
+/// 借剪贴板 + Ctrl+V 上屏。`Restore` 随后恢复原剪贴板（文本/图片）；`KeepText` 把这次写入留下。
+/// 写入带 ExcludeClipboardContentFromMonitorProcessing 标记，不进系统剪贴板历史与云同步。
+pub fn paste(text: &str, after: crate::AfterPaste) {
     let Ok(mut cb) = arboard::Clipboard::new() else {
         type_text(text);
         return;
     };
-    let saved_text = cb.get_text().ok();
-    let saved_image = if saved_text.is_none() { cb.get_image().ok() } else { None };
-    if cb.set_text(text).is_err() {
+    let saved_text = if after == crate::AfterPaste::Restore { cb.get_text().ok() } else { None };
+    let saved_image = if after == crate::AfterPaste::Restore && saved_text.is_none() { cb.get_image().ok() } else { None };
+    if cb.set().exclude_from_monitoring().text(text).is_err() {
         type_text(text);
         return;
     }
@@ -181,9 +247,9 @@ pub fn paste(text: &str) {
         }
         if let Ok(mut cb) = arboard::Clipboard::new() {
             if let Some(t) = saved_text {
-                let _ = cb.set_text(t);
+                let _ = cb.set().exclude_from_monitoring().text(t);
             } else if let Some(i) = saved_image {
-                let _ = cb.set_image(i);
+                let _ = cb.set().exclude_from_monitoring().image(i);
             }
         }
     });
@@ -222,7 +288,7 @@ pub fn paste_remote(text: &str, delay_ms: u64) {
         if set_clipboard(&text) {
             remote_paste_now(delay_ms);
         } else {
-            paste(&text);
+            paste(&text, crate::AfterPaste::Restore);
         }
     });
 }
@@ -277,6 +343,62 @@ pub fn secure_input() -> bool {
     false
 }
 
+/// 焦点处是否接受文本。取到插入符必定可输入；取不到时拿不准（微信、Windows Terminal 等自绘
+/// 输入框不提供系统插入符），与 macOS 一致按可输入处理。只有能确认焦点在桌面、任务栏或
+/// 资源管理器文件列表这类不收文字的地方时才返回 false，避免退格键送进去误删文件。
+pub fn has_text_target() -> bool {
+    if caret().is_some() {
+        return true;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        if matches!(class_name(fg).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let focus = if GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndFocus.is_invalid() { gti.hwndFocus } else { fg };
+        // 焦点或其祖先是外壳文件视图（桌面图标、资源管理器文件列表）或列表/树控件：确定不收文字
+        let mut h = focus;
+        for _ in 0..8 {
+            if h.is_invalid() {
+                break;
+            }
+            if matches!(class_name(h).as_str(), "SHELLDLL_DefView" | "SysListView32" | "SysTreeView32") {
+                return false;
+            }
+            match GetParent(h) {
+                Ok(p) => h = p,
+                Err(_) => break,
+            }
+        }
+        true
+    }
+}
+
+fn class_name(h: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// 只写剪贴板，不发 Ctrl+V，也不恢复原内容：焦点没有输入框时把文字留在这里
+pub fn copy(text: &str) {
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set_text(text);
+    }
+}
+
+/// 定稿留在剪贴板：排除系统剪贴板历史与云同步，只写一次。
+pub fn copy_output(text: &str) {
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set().exclude_from_monitoring().text(text);
+    }
+}
+
 impl FrontApp {
     pub fn activate(&self) {
         unsafe {
@@ -304,6 +426,95 @@ impl FrontApp {
     }
 }
 
+struct AudioCom(bool);
+
+impl Drop for AudioCom {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+thread_local! {
+    // 音量后端固定在独立 worker 线程；COM 只初始化一次，避免每个 20ms fade 帧重复增加 COM 引用计数。
+    static AUDIO_COM: AudioCom = AudioCom(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() });
+}
+
+fn init_audio_com() -> bool {
+    AUDIO_COM.with(|com| com.0)
+}
+
+fn audio_device(id: Option<&str>) -> Option<IMMDevice> {
+    if !init_audio_com() {
+        return None;
+    }
+    let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()? };
+    match id {
+        None => unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok() },
+        Some(id) => {
+            let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())).ok() }
+        }
+    }
+}
+
+fn device_id(device: &IMMDevice) -> Option<String> {
+    let raw = unsafe { device.GetId().ok()? };
+    let id = unsafe { raw.to_string().ok() };
+    unsafe { CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void)) };
+    id
+}
+
+fn endpoint(device: &IMMDevice) -> Option<IAudioEndpointVolume> {
+    unsafe { device.Activate(CLSCTX_ALL, None).ok() }
+}
+
+fn output_snapshot(device: IMMDevice) -> Option<OutputVolumeSnapshot> {
+    let device_id = device_id(&device)?;
+    let endpoint = endpoint(&device)?;
+    let value = unsafe { endpoint.GetMasterVolumeLevelScalar().ok()? };
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return None;
+    }
+    let muted = unsafe { endpoint.GetMute().ok() }.map(|v| v.as_bool());
+    Some(OutputVolumeSnapshot {
+        device_id,
+        native_id: 0,
+        muted,
+        values: vec![OutputVolumeValue { element: 0, value }],
+    })
+}
+
+pub(crate) fn output_volume_default() -> Option<OutputVolumeSnapshot> {
+    output_snapshot(audio_device(None)?)
+}
+
+pub(crate) fn output_volume_for(original: &OutputVolumeSnapshot) -> Option<OutputVolumeSnapshot> {
+    let current = output_snapshot(audio_device(Some(&original.device_id))?)?;
+    current.same_device(original).then_some(current)
+}
+
+pub(crate) fn output_volume_write(
+    desired: &OutputVolumeSnapshot,
+    expected: &OutputVolumeSnapshot,
+) -> Option<OutputVolumeSnapshot> {
+    if !desired.same_device(expected) || desired.values.len() != 1 || expected.values.len() != 1 {
+        return None;
+    }
+    let device = audio_device(Some(&expected.device_id))?;
+    let current = output_snapshot(device.clone())?;
+    if !current.matches(expected) {
+        return None;
+    }
+    let endpoint = endpoint(&device)?;
+    unsafe { endpoint.SetMasterVolumeLevelScalar(desired.values[0].value.clamp(0.0, 1.0), std::ptr::null()).ok()? };
+    let actual = output_snapshot(device)?;
+    // Endpoint 可能量化 master scalar；平台写成功后保留实际回读值，后续用它区分 VoiceKey 自己的状态与用户手调。
+    let same_mute = actual.muted.is_none() || expected.muted.is_none() || actual.muted == expected.muted;
+    (actual.same_device(desired) && same_mute).then_some(actual)
+}
+
 pub mod perm {
     use super::MicStatus;
 
@@ -321,10 +532,7 @@ pub mod perm {
 }
 
 pub mod keys {
-    use crate::{HoldKey, Special, ALT, CTRL, META, SHIFT};
-
-    /// VK_MBUTTON
-    pub const MOUSE_MIDDLE: u32 = 0x04;
+    use crate::{HoldKey, Special, ALT, CTRL, META, MOUSE_BASE, SHIFT};
 
     pub fn modifier(code: u32) -> Option<(u8, &'static str)> {
         Some(match code {
@@ -336,7 +544,6 @@ pub mod keys {
             0xA5 => (ALT, "右 Alt"),
             0x5B => (META, "左 Win"),
             0x5C => (META, "右 Win"),
-            MOUSE_MIDDLE => (0, "鼠标中键"),
             _ => return None,
         })
     }
@@ -345,6 +552,7 @@ pub mod keys {
         Some(match code {
             0x1B => Special::Escape,
             0x0D => Special::Enter,
+            0x09 => Special::Tab,
             0x26 => Special::Up,
             0x28 => Special::Down,
             0x31..=0x39 => Special::Digit((code - 0x30) as u8),
@@ -391,7 +599,7 @@ pub mod keys {
             HoldKey { id: "leftAlt", code: 0xA4, name: "左 Alt" },
             HoldKey { id: "leftCtrl", code: 0xA2, name: "左 Ctrl" },
             HoldKey { id: "leftShift", code: 0xA0, name: "左 Shift" },
-            HoldKey { id: "middleMouse", code: MOUSE_MIDDLE, name: "鼠标中键" },
+            HoldKey { id: "middleMouse", code: MOUSE_BASE + 2, name: "鼠标中键" },
         ]
     }
 }

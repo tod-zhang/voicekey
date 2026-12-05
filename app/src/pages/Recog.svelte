@@ -1,11 +1,19 @@
 <script lang="ts">
   import { app, save } from "../lib/store.svelte";
-  import { call, CH, LOCAL, type Channel } from "../lib/api";
+  import { call, CH, LOCAL, LOGIN, type Channel } from "../lib/api";
   import ChIcon from "../lib/ChIcon.svelte";
+  import Account from "./Account.svelte";
   import Compare from "./Compare.svelte";
+  import Jev from "./Jev.svelte";
+  import Llm from "./Llm.svelte";
 
   const s = $derived(app.s!);
   const engines = $derived(app.info!.channels.filter((c) => c !== "all"));
+  const loginChannels = $derived(
+    s.channel === "all"
+      ? engines.filter((c) => s.multi.includes(c) && LOGIN[c])
+      : LOGIN[s.channel] ? [s.channel] : [],
+  );
   const pick = (c: Channel) => save({ channel: c });
   const st = (c: Channel) => app.models[c] ?? { state: "missing" };
   const dl = (e: Event, c: Channel) => { e.stopPropagation(); call("model_download", { ch: c }); };
@@ -39,6 +47,9 @@
           {/if}
         </div>
       {/if}
+      {#if LOGIN[c]}
+        <div class="dl">{#if app.accounts[c]}<span class="ok">● 已登录</span>{:else}未登录{/if}</div>
+      {/if}
     </button>
   {/each}
   <button class="ch" class:wide={engines.length % 2 === 0} class:on={s.channel === "all"} onclick={() => pick("all")}>
@@ -57,6 +68,8 @@
     </div>
   </button>
 </div>
+{#each loginChannels as ch (ch)}<Account {ch} />{/each}
+{#if s.channel === "all"}<Llm /><Jev />{/if}
 {#if !app.info!.offline.supported}
   <div class="note">ⓘ 豆包离线仅支持 Apple 芯片的 Mac，其他设备可使用微信离线。</div>
 {/if}

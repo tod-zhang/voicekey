@@ -1,4 +1,4 @@
-import { call, on, applyLook, type AppInfo, type Settings, type Perms, type Model, type Shortcut, type OfflineStatus, type Channel, type UpdateStatus } from "./api";
+import { call, on, applyLook, type AppInfo, type Settings, type Perms, type Model, type OfflineStatus, type Channel, type UpdateStatus } from "./api";
 
 export const app = $state({
   info: null as AppInfo | null,
@@ -9,8 +9,15 @@ export const app = $state({
   recording: false,
   mics: [] as string[],
   models: {} as Partial<Record<Channel, OfflineStatus>>,
+  accounts: {} as Partial<Record<Channel, boolean>>,
   update: { state: "idle" } as UpdateStatus,
 });
+
+let activeRecordingId = 0, completedRecordingId = 0;
+export function setRecordingId(id: number) {
+  activeRecordingId = id;
+  if (id && id === completedRecordingId) app.recording = false;
+}
 
 export function save(patch: Partial<Settings>) {
   if (!app.s) return;
@@ -36,6 +43,7 @@ export async function init() {
   app.s = info.settings;
   app.perms = info.perms;
   app.models = info.models;
+  app.accounts = info.accounts;
   app.update = info.update;
   const look = () => app.s && applyLook(info.platform, app.s.theme);
   look();
@@ -46,9 +54,13 @@ export async function init() {
   });
   on<number>("level", (v) => (app.level = v));
   on<{ ch: Channel; status: OfflineStatus }>("model", (v) => (app.models[v.ch] = v.status));
+  on<Partial<Record<Channel, boolean>>>("accounts", (v) => (app.accounts = v));
   on<UpdateStatus>("update", (v) => (app.update = v));
   on<Model>("compare", (m) => (app.compare = m));
-  on<Shortcut | null>("recorded", () => (app.recording = false));
+  on<number>("recorded", (id) => {
+    completedRecordingId = id;
+    if (id === activeRecordingId) app.recording = false;
+  });
   await on<string[]>("microphones", (mics) => {
     ++micRevision;
     app.mics = mics;
