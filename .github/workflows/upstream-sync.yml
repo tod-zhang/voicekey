@@ -1,0 +1,147 @@
+name: Upstream sync
+
+# 每天检查上游 J3n5en/voicekey 是否有新提交：
+# - 能干净合并：把上游合进 upstream-sync 分支，开（或更新）一个指向 main 的 PR，等你审核后再合并
+# - 有冲突：不推任何代码，开（或更新）一个 issue，列出冲突文件，交给人或 Claude 手动解决
+# 永远不会直接推 main。
+#
+# 需要的一次性设置：
+# 1. Settings → Actions → General → Workflow permissions：勾选
+#    “Allow GitHub Actions to create and approve pull requests”
+# 2.（推荐）Settings → Secrets and variables → Actions 新建 SYNC_TOKEN：
+#    一个对本仓库有 Contents / Pull requests / Issues / Workflows 读写权限的 fine-grained PAT。
+#    上游一旦改了 .github/workflows 下的文件，默认的 GITHUB_TOKEN 无权推送，会推送失败；
+#    用 PAT 推送的 PR 也会正常触发 CI。
+on:
+  schedule:
+    - cron: '17 1 * * *' # 每天 UTC 01:17（北京时间 09:17）
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: J3n5en/voicekey
+  UPSTREAM_BRANCH: main
+  BASE_BRANCH: main
+  SYNC_BRANCH: upstream-sync
+  CONFLICT_LABEL: upstream-conflict
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream
+        id: check
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          UP_SHA=$(git rev-parse FETCH_HEAD)
+          echo "up_sha=$UP_SHA" >> "$GITHUB_OUTPUT"
+          echo "up_short=${UP_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$UP_SHA" "origin/$BASE_BRANCH"; then
+            echo "上游没有新提交，结束。"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "new=true" >> "$GITHUB_OUTPUT"
+          echo "count=$(git rev-list --count "origin/$BASE_BRANCH..$UP_SHA")" >> "$GITHUB_OUTPUT"
+
+      - name: Close stale conflict issues
+        if: steps.check.outputs.new == 'false'
+        run: |
+          for n in $(gh issue list --label "$CONFLICT_LABEL" --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "main 已包含上游最新提交，关闭。"
+          done
+
+      - name: Merge upstream into sync branch
+        id: merge
+        if: steps.check.outputs.new == 'true'
+        env:
+          UP_SHA: ${{ steps.check.outputs.up_sha }}
+        run: |
+          # 已经有未合并的同步 PR 时，在原分支上继续合（保留你或 Claude 在上面做过的修改）；
+          # 否则从最新 main 重新开分支。
+          OPEN_PR=$(gh pr list --head "$SYNC_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[0].number // empty')
+          echo "open_pr=$OPEN_PR" >> "$GITHUB_OUTPUT"
+          if [ -n "$OPEN_PR" ] && git fetch --no-tags origin "$SYNC_BRANCH"; then
+            git checkout -B "$SYNC_BRANCH" FETCH_HEAD
+            git merge --no-edit "origin/$BASE_BRANCH" || { git merge --abort; echo "conflict=true" >> "$GITHUB_OUTPUT"; }
+          else
+            git checkout -B "$SYNC_BRANCH" "origin/$BASE_BRANCH"
+          fi
+
+          if [ "$(grep -c '^conflict=true' "$GITHUB_OUTPUT")" = "0" ]; then
+            if git merge-base --is-ancestor "$UP_SHA" HEAD; then
+              echo "同步分支已包含上游 ${UP_SHA:0:7}。"
+              echo "conflict=false" >> "$GITHUB_OUTPUT"
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if git merge --no-ff --no-edit -m "Merge upstream ${UPSTREAM_REPO}@${UP_SHA:0:7}" "$UP_SHA"; then
+              echo "conflict=false" >> "$GITHUB_OUTPUT"
+              git push --force-with-lease origin "$SYNC_BRANCH"
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt
+            git merge --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update sync PR
+        if: steps.check.outputs.new == 'true' && steps.merge.outputs.conflict == 'false'
+        env:
+          UP_SHA: ${{ steps.check.outputs.up_sha }}
+          COUNT: ${{ steps.check.outputs.count }}
+          OPEN_PR: ${{ steps.merge.outputs.open_pr }}
+        run: |
+          LOG=$(git log --no-merges --format='- %s (%h)' "origin/$BASE_BRANCH..$UP_SHA" | head -100)
+          BODY=$(printf '自动同步上游 [%s](https://github.com/%s) 到 `%s`（%s 个新提交），合并无冲突。\n\n合并前请确认本 fork 的功能仍然正常：macOS UU 远程粘贴（HID 事件源）、Windows 远程实时输入、HID 快捷键、繁体中文输出。\n\n### 上游新提交\n%s\n' \
+            "$UPSTREAM_REPO@${UP_SHA:0:7}" "$UPSTREAM_REPO" "${UP_SHA:0:7}" "$COUNT" "$LOG")
+          TITLE="Sync upstream ${UPSTREAM_REPO}@${UP_SHA:0:7}"
+          if [ -n "$OPEN_PR" ]; then
+            gh pr edit "$OPEN_PR" --title "$TITLE" --body "$BODY"
+          else
+            gh pr create --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --title "$TITLE" --body "$BODY"
+          fi
+          # 合并已经干净时，关掉之前遗留的冲突 issue
+          for n in $(gh issue list --label "$CONFLICT_LABEL" --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "上游已能干净合并，见同步 PR。"
+          done
+
+      - name: Report conflicts
+        if: steps.check.outputs.new == 'true' && steps.merge.outputs.conflict == 'true'
+        env:
+          UP_SHA: ${{ steps.check.outputs.up_sha }}
+          COUNT: ${{ steps.check.outputs.count }}
+          OPEN_PR: ${{ steps.merge.outputs.open_pr }}
+        run: |
+          FILES=$( [ -s /tmp/conflicts.txt ] && sed 's/^/- `/; s/$/`/' /tmp/conflicts.txt || echo '- （同步分支与 main 本身冲突，请先处理已有的同步 PR）')
+          BODY=$(printf '上游 [%s](https://github.com/%s/commit/%s) 有 %s 个新提交，自动合并到 `%s` 时发生冲突，没有推送任何代码。\n\n### 冲突文件\n%s\n\n### 手动处理\n```sh\ngit fetch https://github.com/%s.git %s\ngit checkout -B %s origin/%s\ngit merge FETCH_HEAD   # 解决冲突时保留 fork 功能：UU 远程粘贴、Windows 远程实时输入、HID 快捷键、繁体中文输出\ngit push -u origin %s   # 然后开 PR 到 %s\n```\n解决并合并后，下次定时运行会自动关闭此 issue。\n' \
+            "$UPSTREAM_REPO@${UP_SHA:0:7}" "$UPSTREAM_REPO" "$UP_SHA" "$COUNT" "$BASE_BRANCH" "$FILES" \
+            "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$SYNC_BRANCH" "$BASE_BRANCH" "$SYNC_BRANCH" "$BASE_BRANCH")
+          gh label create "$CONFLICT_LABEL" --color D93F0B --description '上游同步有冲突' 2>/dev/null || true
+          TITLE="上游同步冲突：${UPSTREAM_REPO}@${UP_SHA:0:7}"
+          ISSUE=$(gh issue list --label "$CONFLICT_LABEL" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$ISSUE" ]; then
+            gh issue edit "$ISSUE" --title "$TITLE" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --label "$CONFLICT_LABEL" --body "$BODY"
+          fi
