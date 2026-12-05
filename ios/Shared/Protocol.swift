@@ -61,13 +61,18 @@ struct Config: Codable, Equatable {
     var idleMinutes: Int
     /// 多渠道候选默认选中上次上屏的渠道
     var lastPick: String?
+    /// 多渠道候选各渠道上屏次数，次数多的排前
+    var pickCounts: [String: Int]? = nil
     /// 待机方式；旧版配置没有此字段，按画中画
     var standby: Standby?
     /// 点麦克风说话时停顿多少秒自动结束；缺省 1.5
     var silence: Double? = nil
+    /// 静音自动结束开关；缺省开启，关闭后只能再点一次麦克风结束
+    var silenceAuto: Bool? = nil
 
     static let idleChoices = [5, 10, 30, 0]
     private static let doubao = Channel(id: "e", engine: "doubao", name: "豆包", on: false)
+    private static let chatterfly = Channel(id: "f", engine: "chatterfly", name: "Chatterfly", on: false)
 
     static let initial = Config(
         channels: [
@@ -76,6 +81,7 @@ struct Config: Codable, Equatable {
             Channel(id: "c", engine: "iflytek", name: "讯飞", on: false),
             Channel(id: "d", engine: "baidu", name: "百度", on: false),
             doubao,
+            chatterfly,
         ],
         multi: true, defaultChannel: "a", idleMinutes: 10, lastPick: nil, standby: .pip)
 
@@ -83,6 +89,8 @@ struct Config: Codable, Equatable {
     var isMulti: Bool { multi && enabled.count >= 2 }
     var standbyMode: Standby { standby ?? .pip }
     var silenceSeconds: Double { min(max(silence ?? 1.5, 1), 5) }
+    /// 键盘发 start 时的 silenceStop；关闭时为 nil
+    var silenceStop: Double? { silenceAuto ?? true ? silenceSeconds : nil }
 
     /// 按当前设置本次参与识别的渠道
     var active: [Channel] {
@@ -96,6 +104,15 @@ struct Config: Codable, Equatable {
         return ids.compactMap { id in enabled.first { $0.id == id } }
     }
 
+    /// 按上屏次数从多到少排，次数相同保持原顺序
+    func byPicks(_ chans: [Channel]) -> [Channel] {
+        let n = pickCounts ?? [:]
+        return chans.enumerated().sorted { a, b in
+            let x = n[a.element.id] ?? 0, y = n[b.element.id] ?? 0
+            return x != y ? x > y : a.offset < b.offset
+        }.map(\.element)
+    }
+
     static func load() -> Config { Bus.read(Config.self, VK.File.config)?.migrated() ?? .initial }
 
     /// 旧默认名换成真实名称；缺少的豆包默认关闭，已有设置不动
@@ -104,12 +121,13 @@ struct Config: Codable, Equatable {
         for i in c.channels.indices where c.channels[i].name == "渠道 \(c.channels[i].id.uppercased())" {
             c.channels[i].name = Self.initial.channels.first { $0.engine == c.channels[i].engine }?.name ?? c.channels[i].name
         }
-        if !c.channels.contains(where: { $0.engine == Self.doubao.engine }) {
-            var channel = Self.doubao
+        for base in [Self.doubao, Self.chatterfly]
+        where !c.channels.contains(where: { $0.engine == base.engine }) {
+            var channel = base
             var suffix = 0
             while c.channels.contains(where: { $0.id == channel.id }) {
                 suffix += 1
-                channel.id = "\(Self.doubao.id)\(suffix)"
+                channel.id = "\(base.id)\(suffix)"
             }
             c.channels.append(channel)
         }
@@ -588,6 +606,12 @@ struct SilenceDetector {
         guard heard else { return false }
         quiet += duration
         return quiet >= hold
+    }
+
+    /// 识别文字仍在变化：视为在说话，避免声音小时被静音判定中途截断
+    mutating func voice() {
+        heard = true
+        quiet = 0
     }
 }
 
