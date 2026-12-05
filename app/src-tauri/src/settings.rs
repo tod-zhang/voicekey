@@ -233,6 +233,8 @@ pub struct Settings {
     pub paste_apps: Vec<String>,
     /// 输出简体或繁体
     pub script: Script,
+    /// 长按键是鼠标键时，前台是全屏游戏（浏览器除外）就临时改用这个键盘预设键（Windows）；空字符串表示不切换
+    pub game_hold_key: String,
 }
 
 impl Default for Settings {
@@ -276,6 +278,7 @@ impl Default for Settings {
             remote_streaming: false,
             paste_apps: ["weixin", "wechat"].map(String::from).to_vec(),
             script: Script::Hans,
+            game_hold_key: "rightAlt".into(),
         }
     }
 }
@@ -326,6 +329,9 @@ impl Settings {
         if !custom && !voicekey_platform::hold_keys().iter().any(|k| k.id == self.hold_key) {
             self.hold_key = voicekey_platform::hold_keys()[0].id.into();
         }
+        if !self.game_hold_key.is_empty() && self.game_hold_codes().is_empty() {
+            self.game_hold_key = "rightAlt".into();
+        }
         self.silence = self.silence.clamp(1.0, 5.0);
         self.remote_delay = self.remote_delay.clamp(100, 2000);
         self.history_limit = self.history_limit.clamp(1, HISTORY_LIMIT_MAX);
@@ -363,6 +369,15 @@ impl Settings {
     /// 输出目标是否只能粘贴、不能逐字打字
     pub fn is_paste_only(&self, exe: &str) -> bool {
         self.paste_apps.iter().map(|a| a.trim().to_lowercase()).any(|a| !a.is_empty() && exe.contains(&a))
+    }
+
+    /// 全屏游戏时的备用长按键，只认键盘预设键
+    pub fn game_hold_codes(&self) -> Vec<u32> {
+        voicekey_platform::hold_keys()
+            .iter()
+            .filter(|k| k.id == self.game_hold_key && !voicekey_platform::is_mouse_button(k.code))
+            .map(|k| k.code)
+            .collect()
     }
 
     pub fn hold_codes(&self) -> Vec<u32> {

@@ -43,7 +43,7 @@ export interface Settings {
   jev: JevConfig; llm: LlmConfig; historyEnabled: boolean; historyLimit: number; stripPunctuation: boolean;
   forcePasteWithoutTarget: boolean; copyOutput: boolean; autoUpdate: boolean;
   remoteCompat: boolean; remoteApps: string[]; remoteDelay: number; remoteStreaming: boolean;
-  pasteApps: string[]; script: Script;
+  pasteApps: string[]; script: Script; gameHoldKey: string;
 }
 export interface HistoryEntry { text: string; ts: number; channel: Channel; delivered: boolean }
 export interface HistoryView { items: HistoryEntry[]; sel: number; enabled: boolean }

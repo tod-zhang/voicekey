@@ -34,10 +34,9 @@ fn apply<R: Runtime>(app: &AppHandle<R>, s: &Settings) {
     let st = app.state::<AppState>();
     {
         let mut c = st.hk.config.write().unwrap();
-        c.set_hold(&s.hold_codes());
         c.tap = s.tap_shortcut.clone();
     }
-    st.hk.sync_mouse_hook();
+    st.hk.set_hold_keys(s.hold_codes(), s.game_hold_codes());
     ui::refresh_tray(app, s, st.hk.paused.load(Ordering::Relaxed));
     ui::sync_pick(app, s.channel == Channel::All);
     let al = app.autolaunch();
@@ -371,6 +370,14 @@ fn main() {
             app.manage(AppState { settings: Arc::new(RwLock::new(settings.clone())), hk: hk.clone(), tx: tx.clone(), qwen: qwen.clone() });
 
             let (htx, mut hrx) = mpsc::unbounded_channel();
+            #[cfg(windows)]
+            {
+                let hk = hk.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    hk.set_gaming(pf::fullscreen_app());
+                });
+            }
             hotkey::start(hk, htx);
             tauri::async_runtime::spawn(async move {
                 while let Some(e) = hrx.recv().await {

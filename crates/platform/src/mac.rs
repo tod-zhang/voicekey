@@ -254,6 +254,11 @@ pub(crate) fn type_text(text: &str) {
 /// macOS 的鼠标键走同一个事件钩子，不需要单独开关
 pub fn set_mouse_hook(_on: bool) {}
 
+/// 只在 Windows 上按全屏游戏切换长按键
+pub fn fullscreen_app() -> bool {
+    false
+}
+
 /// Windows 用于重放被吞掉的修饰键；macOS 不吞修饰键，鼠标键被吞后也不重放
 pub fn inject_key(_code: u32, _down: bool) {}
 
