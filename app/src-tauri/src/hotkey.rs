@@ -29,6 +29,12 @@ pub struct Config {
     pub hold: u32,
     pub chord: Option<Chord>,
     pub tap: Option<Shortcut>,
+    /// 设置里的长按键
+    pub normal: Vec<u32>,
+    /// 全屏游戏时替换用的键盘长按键；空表示不替换
+    pub game: Vec<u32>,
+    /// hold/chord 当前对应的键
+    current: Vec<u32>,
 }
 
 /// 长按组合：若干修饰键（区分左右）+ 至多一个普通键
@@ -80,6 +86,9 @@ pub struct Shared {
     recorder: Mutex<Recorder>,
     /// 托盘「暂停监听」
     pub paused: AtomicBool,
+    /// 前台是全屏游戏（Windows）
+    gaming: AtomicBool,
+    state: Arc<Mutex<State>>,
 }
 
 #[derive(Default)]
@@ -129,6 +138,55 @@ impl Shared {
         pf::set_mouse_hook(on);
     }
 
+    /// 设置变化时调用：记下平时的长按键和全屏游戏时的备用键，再按当前状态生效
+    pub fn set_hold_keys(&self, normal: Vec<u32>, game: Vec<u32>) {
+        {
+            let mut c = self.config.write().unwrap();
+            c.normal = normal;
+            c.game = game;
+            c.current = vec![u32::MAX];
+        }
+        self.refresh_hold();
+    }
+
+    /// 定时报告前台是否全屏游戏。长按键用到鼠标键时，游戏里改用备用键盘键并摘掉鼠标钩子，
+    /// 鼠标输入就完全不经过本进程；离开游戏再换回来。
+    pub fn set_gaming(&self, on: bool) {
+        self.gaming.store(on, Ordering::Release);
+        let stale = {
+            let c = self.config.read().unwrap();
+            self.wanted(&c) != c.current
+        };
+        if stale {
+            self.refresh_hold();
+        }
+    }
+
+    fn wanted(&self, c: &Config) -> Vec<u32> {
+        let swap = self.gaming.load(Ordering::Acquire)
+            && !c.game.is_empty()
+            && c.normal.iter().any(|&k| pf::is_mouse_button(k));
+        if swap { c.game.clone() } else { c.normal.clone() }
+    }
+
+    fn refresh_hold(&self) {
+        {
+            let mut c = self.config.write().unwrap();
+            let want = self.wanted(&c);
+            if want != c.current {
+                // 正按着鼠标长按键时先不换：换了以后松开事件可能收不到，状态会卡住。下一轮再试。
+                let s = self.state.lock().unwrap();
+                if s.down_code.is_some_and(pf::is_mouse_button) || s.held_key.is_some_and(pf::is_mouse_button) {
+                    return;
+                }
+                drop(s);
+                c.set_hold(&want);
+                c.current = want;
+            }
+        }
+        self.sync_mouse_hook();
+    }
+
     pub fn is_current_recording(&self, id: u32) -> bool {
         self.recorder.lock().unwrap().id == id
     }
@@ -143,7 +201,7 @@ impl Shared {
 }
 
 pub fn start(shared: Arc<Shared>, tx: UnboundedSender<HotEvent>) {
-    let state = Arc::new(Mutex::new(State::default()));
+    let state = shared.state.clone();
     pf::start_hook(Box::new(move |e| handle(&shared, &state, &tx, e)));
 }
 

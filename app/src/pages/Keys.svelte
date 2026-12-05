@@ -6,6 +6,7 @@
   const s = $derived(app.s!);
   const mac = $derived(app.info!.platform === "mac");
   const hold = $derived(holdName(s, app.info!.holdKeys));
+  const kbdKeys = $derived(app.info!.holdKeys.filter((k) => k.id !== "middleMouse"));
   const prefix = (m: number) =>
     (mac ? [[1, "⌃"], [2, "⌥"], [4, "⇧"], [8, "⌘"]] : [[1, "Ctrl+"], [2, "Alt+"], [4, "Shift+"], [8, "Win+"]])
       .filter(([b]) => m & (b as number)).map(([, n]) => n).join("");
@@ -93,6 +94,18 @@
   </div>
 </div>
 {#if error}<p role="alert">{error}</p>{/if}
+{#if !mac}
+  <h3>全屏游戏</h3>
+  <div class="group">
+    <div class="row">
+      <label class="lbl" for="game-hold">游戏里改用的长按键<small>长按键用了鼠标键时，前台是全屏或无边框全屏的程序（浏览器除外）就临时换成这个键盘键，同时不再监听鼠标；退出全屏后自动换回。避免和游戏里的鼠标操作冲突。</small></label>
+      <select id="game-hold" class="sel" value={s.gameHoldKey} onchange={(e) => save({ gameHoldKey: e.currentTarget.value })}>
+        {#each kbdKeys as k}<option value={k.id}>{k.name}</option>{/each}
+        <option value="">不切换</option>
+      </select>
+    </div>
+  </div>
+{/if}
 <h3>点按模式</h3>
 <div class="group">
   <div class="row">

@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 mod volume;
 
 pub use imp::{
-    caret, copy, copy_output, front_app, has_text_target, inject_key, paste, paste_remote, secure_input, set_mouse_hook, start_hook,
+    caret, copy, copy_output, front_app, fullscreen_app, has_text_target, inject_key, paste, paste_remote, secure_input, set_mouse_hook, start_hook,
     FrontApp,
 };
 pub use volume::OutputVolumeDucker;
