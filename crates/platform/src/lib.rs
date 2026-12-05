@@ -11,7 +11,7 @@ use win as imp;
 
 use std::sync::{Arc, Condvar, Mutex};
 
-pub use imp::{caret, front_app, inject_key, paste, paste_remote, secure_input, start_hook, FrontApp};
+pub use imp::{caret, front_app, inject_key, paste, paste_remote, secure_input, set_mouse_hook, start_hook, FrontApp};
 
 pub const CTRL: u8 = 1;
 pub const ALT: u8 = 2;

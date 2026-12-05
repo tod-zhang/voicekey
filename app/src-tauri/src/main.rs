@@ -33,6 +33,7 @@ fn apply<R: Runtime>(app: &AppHandle<R>, s: &Settings) {
         let mut c = st.hk.config.write().unwrap();
         c.hold = s.hold_code();
         c.tap = s.tap_shortcut.clone();
+        pf::set_mouse_hook(c.hold == pf::MOUSE_MIDDLE);
     }
     ui::refresh_tray(app, s, st.hk.paused.load(Ordering::Relaxed));
     let al = app.autolaunch();

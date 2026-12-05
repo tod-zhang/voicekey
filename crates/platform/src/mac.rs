@@ -165,6 +165,9 @@ extern "C" fn tap_cb(_proxy: Ref, kind: u32, event: Ref, _refcon: Ref) -> Ref {
 }
 
 /// 安装全局键盘钩子；无辅助功能权限时每 2 秒重试直到授权
+/// macOS 的事件监听不会拖住系统输入，中键一直监听即可
+pub fn set_mouse_hook(_on: bool) {}
+
 pub fn start_hook(f: HookFn) {
     *HOOK.lock().unwrap() = Some(f);
     std::thread::spawn(|| {

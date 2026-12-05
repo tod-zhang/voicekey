@@ -1,5 +1,7 @@
 use crate::{HookFn, KeyEvent, KeyKind, MicStatus, Rect, ALT, CTRL, META, SHIFT};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -8,7 +10,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
@@ -19,8 +21,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId,
-    SetForegroundWindow, SetWindowsHookExW, TranslateMessage, GUITHREADINFO, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
-    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
+    PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    GUITHREADINFO, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
 };
 
 /// 自己注入的事件打标记（dwExtraInfo），钩子里跳过
@@ -95,6 +98,37 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+/// 只有长按键设成鼠标中键时才装鼠标钩子。鼠标钩子会让全系统每一次鼠标移动/点击都先经过本进程：
+/// 一旦本进程卡住，桌面上的点击就会全部卡住，而用 Raw Input 的游戏（如 Dota 2）不受影响，
+/// 看起来像「鼠标还被游戏占着」。
+static MOUSE_WANTED: AtomicBool = AtomicBool::new(false);
+static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+const WM_SYNC_MOUSE: u32 = WM_APP + 1;
+
+pub fn set_mouse_hook(on: bool) {
+    if MOUSE_WANTED.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    let tid = HOOK_TID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_SYNC_MOUSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe fn sync_mouse_hook(cur: &mut Option<HHOOK>) {
+    let want = MOUSE_WANTED.load(Ordering::SeqCst);
+    if want && cur.is_none() {
+        let module = GetModuleHandleW(None).ok();
+        *cur = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module.map(Into::into), 0).ok();
+    } else if !want {
+        if let Some(h) = cur.take() {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    }
+}
+
 pub fn start_hook(f: HookFn) {
     STATE.lock().unwrap().hook = Some(f);
     std::thread::spawn(|| unsafe {
@@ -102,9 +136,17 @@ pub fn start_hook(f: HookFn) {
         if SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), module.map(Into::into), 0).is_err() {
             return;
         }
-        let _ = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module.map(Into::into), 0);
+        let mut mouse = None;
+        sync_mouse_hook(&mut mouse);
+        HOOK_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        // 发布线程 ID 之前 MOUSE_WANTED 可能刚变过，再对齐一次
+        sync_mouse_hook(&mut mouse);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.is_invalid() && msg.message == WM_SYNC_MOUSE {
+                sync_mouse_hook(&mut mouse);
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -126,7 +168,25 @@ fn send(inputs: &[INPUT]) {
     }
 }
 
+/// 重放按键。会在钩子回调里被调用：回调里直接 SendInput 的话，注入的事件要再经过这个正在忙的
+/// 钩子线程，会拖到 LowLevelHooksTimeout，所以交给专门线程按顺序发送
 pub fn inject_key(code: u32, down: bool) {
+    static TX: OnceLock<Mutex<Sender<(u32, bool)>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = channel::<(u32, bool)>();
+        std::thread::spawn(move || {
+            for (code, down) in rx {
+                inject_key_now(code, down);
+            }
+        });
+        Mutex::new(tx)
+    });
+    if let Ok(tx) = tx.lock() {
+        let _ = tx.send((code, down));
+    }
+}
+
+fn inject_key_now(code: u32, down: bool) {
     if code == keys::MOUSE_MIDDLE {
         let flags = if down { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP };
         let mi = MOUSEINPUT { dwFlags: flags, dwExtraInfo: MAGIC, ..Default::default() };
