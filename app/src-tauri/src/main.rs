@@ -57,6 +57,10 @@ pub fn update_settings<R: Runtime>(app: &AppHandle<R>, f: impl FnOnce(&mut Setti
     };
     history::configure(&s);
     apply(app, &s);
+    // 刚打开自动更新时，已经查到的新版本也在空闲时装上
+    if s.auto_update && update::available().is_some() {
+        update::install_when_idle(app);
+    }
     download_model(app, s.channel);
     s.script.warm();
     let _ = app.emit("settings", &s);

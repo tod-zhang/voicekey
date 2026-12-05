@@ -48,6 +48,10 @@
     {/if}
   </div>
   <div class="row">
+    <div class="lbl">自动更新<small>每天检查 GitHub 上的新版本，发现后在没有说话时自动下载安装并重启；关闭后只提示，需手动点「更新并重启」</small></div>
+    <button class="sw" class:on={s.autoUpdate} onclick={() => save({ autoUpdate: !s.autoUpdate })} aria-label="自动更新"></button>
+  </div>
+  <div class="row">
     <div class="lbl">重新运行首次引导</div>
     <button class="btn" onclick={rerun}>打开</button>
   </div>
