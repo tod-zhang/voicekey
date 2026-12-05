@@ -5,7 +5,7 @@ use crate::sound::SoundEvent;
 use crate::{offline, ui, wtoffline, AppState};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -459,6 +459,9 @@ impl Out {
     }
 }
 
+/// 正在录音、识别、等待挑选候选，或已按下快捷键预开麦；自动更新据此避开使用中的时刻
+pub static BUSY: AtomicBool = AtomicBool::new(false);
+
 /// 最近一次输出目标的进程名，设置页据此一键加入远程桌面列表
 pub static LAST_TARGET: Mutex<String> = Mutex::new(String::new());
 
@@ -636,6 +639,7 @@ impl Ctl {
                     let Some(m) = m else { break };
                     let was_idle = self.mode == Mode::Idle;
                     self.handle(m);
+                    BUSY.store(self.mode != Mode::Idle || self.primed.is_some(), Ordering::Relaxed);
                     if !was_idle && self.mode == Mode::Idle {
                         self.refresh_meter();
                     }

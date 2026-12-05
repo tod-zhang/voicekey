@@ -41,7 +41,7 @@ export interface Settings {
   soundEnabled: boolean; soundStart: string; soundProcessing: string; soundError: string;
   autostart: boolean; theme: string; lowerSystemVolume: boolean; lowerSystemVolumePercent: number; onboarded: boolean;
   jev: JevConfig; llm: LlmConfig; historyEnabled: boolean; historyLimit: number; stripPunctuation: boolean;
-  forcePasteWithoutTarget: boolean; copyOutput: boolean;
+  forcePasteWithoutTarget: boolean; copyOutput: boolean; autoUpdate: boolean;
   remoteCompat: boolean; remoteApps: string[]; remoteDelay: number; remoteStreaming: boolean;
   pasteApps: string[]; script: Script;
 }

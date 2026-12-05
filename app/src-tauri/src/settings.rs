@@ -218,6 +218,8 @@ pub struct Settings {
     pub force_paste_without_target: bool,
     /// 上屏同时把本轮定稿留在剪贴板；默认关闭。关闭时借用剪贴板粘贴后会恢复原内容。
     pub copy_output: bool,
+    /// 发现新版本后在空闲时自动下载安装并重启；默认开启
+    pub auto_update: bool,
     /// 远程桌面兼容（Windows）：前台是这些程序时改为等剪贴板同步后粘贴
     pub remote_compat: bool,
     /// 进程名包含其中任一项（不区分大小写）即视为远程桌面客户端
@@ -267,6 +269,7 @@ impl Default for Settings {
             strip_punctuation: false,
             force_paste_without_target: false,
             copy_output: false,
+            auto_update: true,
             remote_compat: true,
             remote_apps: ["uu", "todesk", "sunlogin", "anydesk", "rustdesk", "parsec"].map(String::from).to_vec(),
             remote_delay: 400,
@@ -471,6 +474,15 @@ mod tests {
         assert_eq!(v["forcePasteWithoutTarget"], true);
         let back: Settings = serde_json::from_value(v).unwrap();
         assert!(back.force_paste_without_target);
+    }
+
+    #[test]
+    fn auto_update_defaults_on_for_new_and_legacy_configs() {
+        assert!(Settings::default().auto_update);
+        let legacy: Settings = serde_json::from_str(r#"{"channel":"doubao"}"#).unwrap();
+        assert!(legacy.auto_update);
+        let off: Settings = serde_json::from_str(r#"{"autoUpdate":false}"#).unwrap();
+        assert!(!off.auto_update);
     }
 
     #[test]
