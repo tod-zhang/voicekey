@@ -137,11 +137,15 @@ jobs:
           BODY=$(printf '上游 [%s](https://github.com/%s/commit/%s) 有 %s 个新提交，自动合并到 `%s` 时发生冲突，没有推送任何代码。\n\n### 冲突文件\n%s\n\n### 手动处理\n```sh\ngit fetch https://github.com/%s.git %s\ngit checkout -B %s origin/%s\ngit merge FETCH_HEAD   # 解决冲突时保留 fork 功能：UU 远程粘贴、Windows 远程实时输入、HID 快捷键、繁体中文输出\ngit push -u origin %s   # 然后开 PR 到 %s\n```\n解决并合并后，下次定时运行会自动关闭此 issue。\n' \
             "$UPSTREAM_REPO@${UP_SHA:0:7}" "$UPSTREAM_REPO" "$UP_SHA" "$COUNT" "$BASE_BRANCH" "$FILES" \
             "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$SYNC_BRANCH" "$BASE_BRANCH" "$SYNC_BRANCH" "$BASE_BRANCH")
-          gh label create "$CONFLICT_LABEL" --color D93F0B --description '上游同步有冲突' 2>/dev/null || true
+          # 用 REST 接口而不是 gh issue create：后者通过 GraphQL 查标签，用 fine-grained token 时会报找不到标签
+          REPO="$GITHUB_REPOSITORY"
+          gh api "repos/$REPO/labels" -f name="$CONFLICT_LABEL" -f color=D93F0B -f description='上游同步有冲突' >/dev/null 2>&1 || true
           TITLE="上游同步冲突：${UPSTREAM_REPO}@${UP_SHA:0:7}"
-          ISSUE=$(gh issue list --label "$CONFLICT_LABEL" --state open --json number --jq '.[0].number // empty')
+          ISSUE=$(gh api "repos/$REPO/issues?state=open&per_page=100" \
+            --jq '[.[] | select(.pull_request == null) | select(.title | startswith("上游同步冲突："))][0].number // empty')
           if [ -n "$ISSUE" ]; then
-            gh issue edit "$ISSUE" --title "$TITLE" --body "$BODY"
+            gh api -X PATCH "repos/$REPO/issues/$ISSUE" -f title="$TITLE" -f body="$BODY" --jq .html_url
           else
-            gh issue create --title "$TITLE" --label "$CONFLICT_LABEL" --body "$BODY"
+            gh api "repos/$REPO/issues" -f title="$TITLE" -f body="$BODY" -f "labels[]=$CONFLICT_LABEL" --jq .html_url \
+              || gh api "repos/$REPO/issues" -f title="$TITLE" -f body="$BODY" --jq .html_url
           fi
