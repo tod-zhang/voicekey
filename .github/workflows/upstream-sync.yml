@@ -9,7 +9,8 @@ name: Upstream sync
 # 1. Settings → Actions → General → Workflow permissions：勾选
 #    “Allow GitHub Actions to create and approve pull requests”
 # 2.（推荐）Settings → Secrets and variables → Actions 新建 SYNC_TOKEN：
-#    一个对本仓库有 Contents / Pull requests / Issues / Workflows 读写权限的 fine-grained PAT。
+#    一个对本仓库有 Contents / Pull requests / Workflows 读写权限的 fine-grained PAT
+#    （issue 的创建、更新、关闭都用内置 GITHUB_TOKEN，PAT 不需要 Issues 权限）。
 #    上游一旦改了 .github/workflows 下的文件，默认的 GITHUB_TOKEN 无权推送，会推送失败；
 #    用 PAT 推送的 PR 也会正常触发 CI。
 on:
@@ -65,9 +66,13 @@ jobs:
 
       - name: Close stale conflict issues
         if: steps.check.outputs.new == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          for n in $(gh issue list --label "$CONFLICT_LABEL" --state open --json number --jq '.[].number'); do
-            gh issue close "$n" --comment "main 已包含上游最新提交，关闭。"
+          for n in $(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+              --jq '.[] | select(.pull_request == null) | select(.title | startswith("上游同步冲突：")) | .number'); do
+            gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" -f body="main 已包含上游最新提交，关闭。" >/dev/null
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$n" -f state=closed -f state_reason=completed >/dev/null
           done
 
       - name: Merge upstream into sync branch
@@ -111,6 +116,7 @@ jobs:
           UP_SHA: ${{ steps.check.outputs.up_sha }}
           COUNT: ${{ steps.check.outputs.count }}
           OPEN_PR: ${{ steps.merge.outputs.open_pr }}
+          ISSUE_TOKEN: ${{ github.token }}
         run: |
           LOG=$(git log --no-merges --format='- %s (%h)' "origin/$BASE_BRANCH..$UP_SHA" | head -100)
           BODY=$(printf '自动同步上游 [%s](https://github.com/%s) 到 `%s`（%s 个新提交），合并无冲突。\n\n合并前请确认本 fork 的功能仍然正常：macOS UU 远程粘贴（HID 事件源）、Windows 远程实时输入、HID 快捷键、繁体中文输出。\n\n### 上游新提交\n%s\n' \
@@ -122,8 +128,11 @@ jobs:
             gh pr create --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --title "$TITLE" --body "$BODY"
           fi
           # 合并已经干净时，关掉之前遗留的冲突 issue
-          for n in $(gh issue list --label "$CONFLICT_LABEL" --state open --json number --jq '.[].number'); do
-            gh issue close "$n" --comment "上游已能干净合并，见同步 PR。"
+          export GH_TOKEN="$ISSUE_TOKEN"
+          for n in $(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+              --jq '.[] | select(.pull_request == null) | select(.title | startswith("上游同步冲突：")) | .number'); do
+            gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" -f body="上游已能干净合并，见同步 PR。" >/dev/null
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$n" -f state=closed -f state_reason=completed >/dev/null
           done
 
       - name: Report conflicts
@@ -132,6 +141,8 @@ jobs:
           UP_SHA: ${{ steps.check.outputs.up_sha }}
           COUNT: ${{ steps.check.outputs.count }}
           OPEN_PR: ${{ steps.merge.outputs.open_pr }}
+          # issue 一律用内置 GITHUB_TOKEN（上面已声明 issues: write）；SYNC_TOKEN 可能没有 Issues 写权限，会 403
+          GH_TOKEN: ${{ github.token }}
         run: |
           FILES=$( [ -s /tmp/conflicts.txt ] && sed 's/^/- `/; s/$/`/' /tmp/conflicts.txt || echo '- （同步分支与 main 本身冲突，请先处理已有的同步 PR）')
           BODY=$(printf '上游 [%s](https://github.com/%s/commit/%s) 有 %s 个新提交，自动合并到 `%s` 时发生冲突，没有推送任何代码。\n\n### 冲突文件\n%s\n\n### 手动处理\n```sh\ngit fetch https://github.com/%s.git %s\ngit checkout -B %s origin/%s\ngit merge FETCH_HEAD   # 解决冲突时保留 fork 功能：UU 远程粘贴、Windows 远程实时输入、HID 快捷键、繁体中文输出\ngit push -u origin %s   # 然后开 PR 到 %s\n```\n解决并合并后，下次定时运行会自动关闭此 issue。\n' \
