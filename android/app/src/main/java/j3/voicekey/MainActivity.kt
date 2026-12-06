@@ -129,6 +129,7 @@ private fun Screen(tick: Int, refresh: () -> Unit) {
     var channel by remember { mutableStateOf(p.channel) }
     var multi by remember { mutableStateOf(p.multi.toSet()) }
     var streaming by remember { mutableStateOf(p.streaming) }
+    var punct by remember { mutableStateOf(p.punctuationMode) }
     var pickSend by remember { mutableStateOf(p.pickSend) }
     var silence by remember { mutableFloatStateOf(p.silence) }
     var silenceStop by remember { mutableStateOf(p.silenceStop) }
@@ -266,15 +267,23 @@ private fun Screen(tick: Int, refresh: () -> Unit) {
                 p.bubbleAlways = it
                 VoiceService.instance?.refresh()
             }
-            Toggle("边说边上屏", "识别中的文字实时写入输入框，结束后按定稿修正", streaming) {
-                streaming = it
-                p.streaming = it
-            }
             Toggle("点按说话：静音自动结束", if (silenceStop) "停顿 ${"%.1f".format(silence)} 秒视为说完" else "已关闭，需再点一次结束", silenceStop) {
                 silenceStop = it
                 p.silenceStop = it
             }
             if (silenceStop) Slider(silence, { silence = (it * 2).roundToInt() / 2f; p.silence = silence }, valueRange = 1f..5f, steps = 7)
+        }
+
+        Section("上屏") {
+            Toggle("边说边上屏", "识别中的文字实时写入输入框，结束后按定稿修正", streaming) {
+                streaming = it
+                p.streaming = it
+            }
+            Text("上屏标点", style = MaterialTheme.typography.titleSmall)
+            for (m in PunctuationMode.entries) Choice(m.label, m.desc, punct == m) {
+                punct = m
+                p.punctuationMode = m
+            }
         }
 
         Section("试一试") {
