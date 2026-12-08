@@ -232,13 +232,18 @@ pub struct Settings {
     /// 远程桌面里也边说边上屏（实验）：分段经剪贴板粘贴
     pub remote_streaming: bool,
     /// 不接受逐字模拟输入的程序（Windows，进程名包含其中任一项）：边说边上屏改为结束时一次性粘贴。
-    /// 微信的输入框会把注入的 Unicode 按键错认成逗号、句号等符号
+    /// 微信、Telegram 等程序会把注入的 Unicode 按键错认成逗号、句号等符号
     pub paste_apps: Vec<String>,
     /// 输出简体或繁体
     pub script: Script,
     /// 长按键是鼠标键时，前台是全屏游戏（浏览器除外）就临时改用这个键盘预设键（Windows）；空字符串表示不切换
     pub game_hold_key: String,
 }
+
+/// 「只粘贴的程序」默认名单（进程名片段）
+const PASTE_APPS_DEFAULT: [&str; 3] = ["weixin", "wechat", "telegram"];
+/// 上一版默认名单：sanitize 时据此识别未自定义的旧设置并升级
+const PASTE_APPS_DEFAULT_V1: [&str; 2] = ["weixin", "wechat"];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -280,7 +285,7 @@ impl Default for Settings {
             remote_apps: ["uu", "todesk", "sunlogin", "anydesk", "rustdesk", "parsec"].map(String::from).to_vec(),
             remote_delay: 400,
             remote_streaming: false,
-            paste_apps: ["weixin", "wechat"].map(String::from).to_vec(),
+            paste_apps: PASTE_APPS_DEFAULT.map(String::from).to_vec(),
             script: Script::Hans,
             game_hold_key: "rightAlt".into(),
         }
@@ -339,6 +344,12 @@ impl Settings {
         self.silence = self.silence.clamp(1.0, 5.0);
         self.remote_delay = self.remote_delay.clamp(100, 2000);
         self.history_limit = self.history_limit.clamp(1, HISTORY_LIMIT_MAX);
+        // 仍是旧默认名单（未自定义）的升级用户补上新默认项；自定义过的名单不动
+        if self.paste_apps.len() == PASTE_APPS_DEFAULT_V1.len()
+            && PASTE_APPS_DEFAULT_V1.iter().all(|d| self.paste_apps.iter().any(|a| a.trim().eq_ignore_ascii_case(d)))
+        {
+            self.paste_apps = PASTE_APPS_DEFAULT.map(String::from).to_vec();
+        }
         if let Some(legacy) = self.legacy_strip_punctuation.take() {
             self.punctuation_mode = PunctuationMode::from_legacy_strip(legacy);
         }
@@ -671,5 +682,47 @@ mod script_tests {
     #[test]
     fn legacy_hk_reads_as_tw() {
         assert_eq!(serde_json::from_str::<Script>("\"hk\"").unwrap(), Script::Tw);
+    }
+}
+
+#[cfg(test)]
+mod paste_apps_tests {
+    use super::*;
+
+    fn load(raw: &str) -> Settings {
+        let mut s: Settings = serde_json::from_str(raw).unwrap();
+        s.sanitize();
+        s
+    }
+
+    #[test]
+    fn default_includes_telegram() {
+        let s = Settings::default();
+        assert!(s.is_paste_only("telegram.exe"));
+        assert!(s.is_paste_only("weixin.exe"));
+    }
+
+    #[test]
+    fn old_default_list_gains_telegram() {
+        let s = load(r#"{"pasteApps":["weixin","wechat"]}"#);
+        assert_eq!(s.paste_apps, ["weixin", "wechat", "telegram"]);
+        let s = load(r#"{"pasteApps":["WeChat"," weixin"]}"#);
+        assert!(s.is_paste_only("telegram.exe"));
+    }
+
+    #[test]
+    fn customized_list_is_kept() {
+        let s = load(r#"{"pasteApps":["weixin"]}"#);
+        assert_eq!(s.paste_apps, ["weixin"]);
+        let s = load(r#"{"pasteApps":[]}"#);
+        assert!(s.paste_apps.is_empty());
+        let s = load(r#"{"pasteApps":["weixin","wechat","qq"]}"#);
+        assert_eq!(s.paste_apps, ["weixin", "wechat", "qq"]);
+    }
+
+    #[test]
+    fn missing_key_uses_new_default() {
+        let s = load("{}");
+        assert!(s.is_paste_only("telegram.exe"));
     }
 }
