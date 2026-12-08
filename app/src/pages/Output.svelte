@@ -33,7 +33,7 @@
   </div>
   {#if win && s.streaming && !all}
     <div class="row">
-      <div class="lbl">只粘贴的程序<small>这些程序收不到逐字打出的文字（如微信会把部分字变成标点），改为结束时一次性粘贴；进程名包含其中任一项即生效，用逗号或空格分隔</small></div>
+      <div class="lbl">只粘贴的程序<small>这些程序收不到逐字打出的文字（如微信、Telegram 会把部分字变成标点），改为结束时一次性粘贴；进程名包含其中任一项即生效，用逗号或空格分隔</small></div>
       <input class="txt" value={s.pasteApps.join(", ")} onchange={(e) => setPasteApps(e.currentTarget.value)} />
     </div>
   {/if}
